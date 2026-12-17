@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Run History — BTC/AUD Comparison Log</title>
+    <title>Run History — Crypto/AUD Comparison Log</title>
     <style>
       :root {
         --bg-0: #f4f6f9;
@@ -105,7 +105,7 @@
       <header>
         <div>
           <h1><span class="dot"></span>Run History &amp; Log</h1>
-          <div class="sub">Every 4-hourly sample of the BTC/AUD comparison — an immutable, timestamped record.</div>
+          <div class="sub">Every 4-hourly sample of the BTC/AUD and ETH/AUD comparisons — an immutable, timestamped record.</div>
         </div>
         <a class="back" href="/">← Back to dashboard</a>
       </header>
@@ -116,6 +116,11 @@
       </div>
 
       <div class="controls">
+        <span class="lbl">Market</span>
+        <div class="seg" id="asset-seg">
+          <button data-asset="BTC" class="on">BTC/AUD</button>
+          <button data-asset="ETH">ETH/AUD</button>
+        </div>
         <span class="lbl">Order size</span>
         <div class="seg" id="metric-seg">
           <button data-metric="effective_ask">Top of book</button>
@@ -128,7 +133,7 @@
           <button data-days="30" class="on">30 days</button>
           <button data-days="9999">All</button>
         </div>
-        <label class="toggle" title="Only rank venues with a native BTC/AUD market (exclude USD-routed exchanges)">
+        <label class="toggle" title="Only rank venues with a native AUD market (exclude USD-routed exchanges)">
           <input type="checkbox" id="native-toggle" />
           <span class="track"><span class="thumb"></span></span>
           <span class="tlbl">Native AUD only</span>
@@ -160,6 +165,9 @@
       let META = {}; // id -> {label, logo, conversion}
       let RUNS = []; // [{ts, rows:[{id,metricVal,...}]}]
       let metric = 'eff_1k';
+      // Rows logged before ETH was added have no asset column; they are BTC.
+      let asset = 'BTC';
+      const assetOf = (s) => s.asset || 'BTC';
       let days = 30;
       let nativeOnly = false;
 
@@ -204,7 +212,9 @@
         let counted = 0;
         const rendered = [];
         for (const run of runs) {
-          let venues = run.rows.filter((s) => Number.isFinite(metricVal(s)));
+          let venues = run.rows.filter(
+            (s) => assetOf(s) === asset && Number.isFinite(metricVal(s))
+          );
           if (nativeOnly) venues = venues.filter((s) => !CONV.has(s.exchange));
           if (venues.length < 2) continue;
           counted++;
@@ -226,7 +236,7 @@
             <span class="cnt">${c} (${((c / counted) * 100).toFixed(0)}%)</span>
           </div>`).join('') || '<div class="count">No data for this view.</div>';
         document.getElementById('lead-title').textContent =
-          `Cheapest venue — win count (${counted} runs, ${metricLabel()}${nativeOnly ? ', native AUD only' : ''})`;
+          `Cheapest venue — win count (${asset}/AUD, ${counted} runs, ${metricLabel()}${nativeOnly ? ', native AUD only' : ''})`;
 
         // table
         document.getElementById('run-count').textContent = `${counted} runs`;
@@ -265,6 +275,12 @@
       }
 
       // seg controls
+      document.getElementById('asset-seg').addEventListener('click', (e) => {
+        const b = e.target.closest('button'); if (!b) return;
+        asset = b.dataset.asset;
+        document.querySelectorAll('#asset-seg button').forEach((x) => x.classList.toggle('on', x === b));
+        build();
+      });
       document.getElementById('metric-seg').addEventListener('click', (e) => {
         const b = e.target.closest('button'); if (!b) return;
         metric = b.dataset.metric;

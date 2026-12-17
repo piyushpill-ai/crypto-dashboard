@@ -4,6 +4,10 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
+// Assets the dashboard compares, each against AUD. Every venue fetcher takes
+// one of these and maps it to that venue's own symbol.
+const ASSETS = ['BTC', 'ETH'];
+
 // An unreachable host would otherwise hang until the OS connect timeout
 // (a minute or more), stalling every quote waiting on it.
 const FETCH_TIMEOUT_MS = 10_000;
@@ -36,11 +40,12 @@ function fetchJSON(url, extraHeaders = {}) {
 // book fills in over the first frames — so keep the fullest.
 const COINBYTE_COLLECT_MS = 1500;
 
-function fetchCoinbyteOrderBook() {
+function fetchCoinbyteOrderBook(asset) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket('wss://www.coinbyte.com.au/-/s/hbcloud/ws');
     ws.binaryType = 'arraybuffer';
     let best = null; // fullest frame seen (by total level count)
+    let sawOneSided = false; // a book arrived but with no bids or no asks
     let collectTimer = null;
     const finish = (result, err) => {
       clearTimeout(hardTimeout);
@@ -51,10 +56,23 @@ function fetchCoinbyteOrderBook() {
       err ? reject(err) : resolve(result);
     };
     const hardTimeout = setTimeout(() => {
-      best ? finish(best) : finish(null, new Error('CoinByte WS timeout'));
+      if (best) return finish(best);
+      finish(
+        null,
+        new Error(
+          sawOneSided
+            ? `CoinByte ${asset}/AUD book is one-sided (no bids or no asks)`
+            : 'CoinByte WS timeout'
+        )
+      );
     }, 8000);
     ws.addEventListener('open', () => {
-      ws.send(JSON.stringify({ sub: 'market.btcaud.depth.step0', id: '1' }));
+      ws.send(
+        JSON.stringify({
+          sub: `market.${asset.toLowerCase()}aud.depth.step0`,
+          id: '1',
+        })
+      );
     });
     ws.addEventListener('message', (e) => {
       try {
@@ -68,6 +86,7 @@ function fetchCoinbyteOrderBook() {
           return;
         }
         const tick = msg.tick;
+        if (tick && !(tick.bids?.length && tick.asks?.length)) sawOneSided = true;
         if (tick && tick.bids?.length && tick.asks?.length) {
           const levels = tick.bids.length + tick.asks.length;
           if (!best || levels > best.bids.length + best.asks.length) {
@@ -85,11 +104,25 @@ function fetchCoinbyteOrderBook() {
   });
 }
 
-async function fetchCoinbyteOneShot() {
-  const { bids, asks } = await fetchCoinbyteOrderBook();
+async function fetchCoinbyteOneShot(asset) {
+  const { bids, asks } = await fetchCoinbyteOrderBook(asset);
   const bid = Math.max(...bids.map((b) => +b[0]));
   const ask = Math.min(...asks.map((a) => +a[0]));
   return { bid, ask, last: (bid + ask) / 2 };
+}
+
+// CoinByte sets taker fees per pair and runs promos on some (ETH/AUD was 0%
+// in Nov 2026), and told us to read its published schedule rather than
+// hard-code it.
+async function fetchCoinbyteFeeBps(asset) {
+  const r = await fetchJSON(
+    'https://www.coinbyte.com.au/-/j/open/v1/exchange/setting/fees'
+  );
+  const f = (r.data || []).find(
+    (x) => x.symbol === `${asset.toLowerCase()}aud`
+  );
+  if (!f) throw new Error(`CoinByte: no fee for ${asset}/AUD`);
+  return +f.taker_fee * 10_000;
 }
 
 // Normalize a raw order book into sorted, cleaned [price, volume] ladders:
@@ -109,19 +142,21 @@ function normalizeDepth(bids, asks, cap = 200) {
   };
 }
 
-// Kraken Pro and Kraken Instant Buy trade on the same XBTAUD book; both rows
+// Kraken Pro and Kraken Instant Buy trade on the same AUD book; both rows
 // share this top-of-book quote and differ only in the fee applied on top.
-async function fetchKrakenTicker() {
+const KRAKEN_PAIRS = { BTC: 'XBTAUD', ETH: 'ETHAUD' };
+
+async function fetchKrakenTicker(asset) {
   const r = await fetchJSON(
-    'https://api.kraken.com/0/public/Ticker?pair=XBTAUD'
+    `https://api.kraken.com/0/public/Ticker?pair=${KRAKEN_PAIRS[asset]}`
   );
   const k = r.result[Object.keys(r.result)[0]];
   return { bid: +k.b[0], ask: +k.a[0], last: +k.c[0] };
 }
 
 // ---- USD-routed global venues --------------------------------------------
-// You can't buy BTC/AUD directly on these; the modelled journey is
-// AUD -> USDC (swap) -> move USDC to the venue -> BTC on its USD/USDC book.
+// You can't buy BTC or ETH with AUD directly on these; the modelled journey
+// is AUD -> USDC (swap) -> move USDC to the venue -> coin on its USD/USDC book.
 // The AUD-per-USDC rate comes from CoinJar's real USDC/AUD book (cheapest AU
 // swap). CONVERSION_SWAP_FEE_BPS is the ALL-IN conversion + routing cost — the
 // ~0.10% swap fee PLUS withdrawing/transferring the USDC to the venue —
@@ -139,14 +174,14 @@ async function fetchAudPerUsdc() {
 // Wrap USD/USDC-quoted fetchers so they return AUD-converted values. rateFn
 // supplies AUD-per-USDC (incl. swap fee); defaults to the CoinJar route.
 function convertedQuote(usdFetch, rateFn = fetchAudPerUsdc) {
-  return async () => {
-    const [q, rate] = await Promise.all([usdFetch(), rateFn()]);
+  return async (asset) => {
+    const [q, rate] = await Promise.all([usdFetch(asset), rateFn()]);
     return { bid: q.bid * rate, ask: q.ask * rate, last: q.last * rate };
   };
 }
 function convertedDepth(usdDepth, rateFn = fetchAudPerUsdc) {
-  return async () => {
-    const [d, rate] = await Promise.all([usdDepth(), rateFn()]);
+  return async (asset) => {
+    const [d, rate] = await Promise.all([usdDepth(asset), rateFn()]);
     return normalizeDepth(
       d.bids.map(([p, v]) => [+p * rate, +v]),
       d.asks.map(([p, v]) => [+p * rate, +v])
@@ -154,19 +189,24 @@ function convertedDepth(usdDepth, rateFn = fetchAudPerUsdc) {
   };
 }
 
-// Fees are TAKER fees in basis points (1 bp = 0.01%).
+// Fees are TAKER fees in basis points (1 bp = 0.01%), the same for every asset
+// unless a venue sets liveFeeBps (read from the venue on each request).
+// fetch/depthFetch take the asset ('BTC' | 'ETH'); {A} in a note is replaced
+// with it.
 // feeBakedIn = true means the quoted ask already includes the venue's markup,
 // so we should NOT add taker fee on top — doing so would double-count.
 // Values below reflect public rate cards; update as needed.
+const IR_CODES = { BTC: 'Xbt', ETH: 'Eth' };
+
 const exchanges = {
   coinspot: {
     label: 'CoinSpot Instant Buy',
     note: 'Retail one-click — 1% fee',
     takerFeeBps: 100,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
-        'https://www.coinspot.com.au/pubapi/v2/latest/btc'
+        `https://www.coinspot.com.au/pubapi/v2/latest/${asset.toLowerCase()}`
       );
       const p = r.prices;
       return { bid: +p.bid, ask: +p.ask, last: +p.last };
@@ -177,13 +217,13 @@ const exchanges = {
     note: 'Retail broker — spread baked into price, + 0.5% trading fee on top (standard tier)',
     takerFeeBps: 50,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
         'https://digitalsurge.com.au/api/public/broker/ticker/'
       );
-      const btc = r.BTC;
+      const t = r[asset];
       // buy = what you pay (ask), sell = what you receive (bid); spread is already in these.
-      return { bid: +btc.sell, ask: +btc.buy, last: +btc.last };
+      return { bid: +t.sell, ask: +t.buy, last: +t.last };
     },
   },
   independentreserve: {
@@ -191,9 +231,9 @@ const exchanges = {
     note: 'Order book top',
     takerFeeBps: 50,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.independentreserve.com/Public/GetMarketSummary?primaryCurrencyCode=Xbt&secondaryCurrencyCode=Aud'
+        `https://api.independentreserve.com/Public/GetMarketSummary?primaryCurrencyCode=${IR_CODES[asset]}&secondaryCurrencyCode=Aud`
       );
       return {
         bid: +r.CurrentHighestBidPrice,
@@ -201,9 +241,9 @@ const exchanges = {
         last: +r.LastPrice,
       };
     },
-    depthFetch: async () => {
+    depthFetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.independentreserve.com/Public/GetOrderBook?primaryCurrencyCode=Xbt&secondaryCurrencyCode=Aud'
+        `https://api.independentreserve.com/Public/GetOrderBook?primaryCurrencyCode=${IR_CODES[asset]}&secondaryCurrencyCode=Aud`
       );
       return normalizeDepth(
         r.BuyOrders.map((o) => [o.Price, o.Volume]),
@@ -216,27 +256,30 @@ const exchanges = {
     note: 'Order book top',
     takerFeeBps: 85,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.btcmarkets.net/v3/markets/BTC-AUD/ticker'
+        `https://api.btcmarkets.net/v3/markets/${asset}-AUD/ticker`
       );
       return { bid: +r.bestBid, ask: +r.bestAsk, last: +r.lastPrice };
     },
-    depthFetch: async () => {
+    depthFetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.btcmarkets.net/v3/markets/BTC-AUD/orderbook?level=2'
+        `https://api.btcmarkets.net/v3/markets/${asset}-AUD/orderbook?level=2`
       );
       return normalizeDepth(r.bids, r.asks);
     },
   },
   coinbyte: {
     label: 'CoinByte',
-    note: 'Order book top (WebSocket) — 0.10% taker',
+    note: 'Order book top (WebSocket) — live fee schedule',
+    // Fallback if the fee schedule can't be read: the standard rate, not a
+    // promo that may have ended.
     takerFeeBps: 10,
+    liveFeeBps: fetchCoinbyteFeeBps,
     feeBakedIn: false,
     fetch: fetchCoinbyteOneShot,
-    depthFetch: async () => {
-      const { bids, asks } = await fetchCoinbyteOrderBook();
+    depthFetch: async (asset) => {
+      const { bids, asks } = await fetchCoinbyteOrderBook(asset);
       return normalizeDepth(bids, asks);
     },
   },
@@ -245,15 +288,15 @@ const exchanges = {
     note: 'Order book top — 0.10% taker',
     takerFeeBps: 10,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
-        'https://data.exchange.coinjar.com/products/BTCAUD/ticker'
+        `https://data.exchange.coinjar.com/products/${asset}AUD/ticker`
       );
       return { bid: +r.bid, ask: +r.ask, last: +r.last };
     },
-    depthFetch: async () => {
+    depthFetch: async (asset) => {
       const r = await fetchJSON(
-        'https://data.exchange.coinjar.com/products/BTCAUD/book?level=2'
+        `https://data.exchange.coinjar.com/products/${asset}AUD/book?level=2`
       );
       return normalizeDepth(r.bids, r.asks);
     },
@@ -264,9 +307,9 @@ const exchanges = {
     takerFeeBps: 40,
     feeBakedIn: false,
     fetch: fetchKrakenTicker,
-    depthFetch: async () => {
+    depthFetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.kraken.com/0/public/Depth?pair=XBTAUD&count=100'
+        `https://api.kraken.com/0/public/Depth?pair=${KRAKEN_PAIRS[asset]}&count=100`
       );
       const k = r.result[Object.keys(r.result)[0]];
       return normalizeDepth(k.bids, k.asks);
@@ -286,16 +329,16 @@ const exchanges = {
     note: 'Order book top — 0.70% taker (AU regular tier)',
     takerFeeBps: 70,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
-        'https://www.okx.com/api/v5/market/ticker?instId=BTC-AUD'
+        `https://www.okx.com/api/v5/market/ticker?instId=${asset}-AUD`
       );
       const d = r.data[0];
       return { bid: +d.bidPx, ask: +d.askPx, last: +d.last };
     },
-    depthFetch: async () => {
+    depthFetch: async (asset) => {
       const r = await fetchJSON(
-        'https://www.okx.com/api/v5/market/books?instId=BTC-AUD&sz=100'
+        `https://www.okx.com/api/v5/market/books?instId=${asset}-AUD&sz=100`
       );
       const d = r.data[0];
       return normalizeDepth(d.bids, d.asks);
@@ -303,63 +346,63 @@ const exchanges = {
   },
   binance: {
     label: 'Binance',
-    note: 'Global — BTC-USDC book',
+    note: 'Global — {A}-USDC book',
     takerFeeBps: 10,
     feeBakedIn: false,
     conversion: true,
-    fetch: convertedQuote(async () => {
+    fetch: convertedQuote(async (asset) => {
       const r = await fetchJSON(
-        'https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=BTCUSDC'
+        `https://data-api.binance.vision/api/v3/ticker/bookTicker?symbol=${asset}USDC`
       );
       const bid = +r.bidPrice,
         ask = +r.askPrice;
       return { bid, ask, last: (bid + ask) / 2 };
     }),
-    depthFetch: convertedDepth(async () => {
+    depthFetch: convertedDepth(async (asset) => {
       const r = await fetchJSON(
-        'https://data-api.binance.vision/api/v3/depth?symbol=BTCUSDC&limit=100'
+        `https://data-api.binance.vision/api/v3/depth?symbol=${asset}USDC&limit=100`
       );
       return { bids: r.bids, asks: r.asks };
     }),
   },
   kucoin: {
     label: 'KuCoin',
-    note: 'Global — BTC-USDC book',
+    note: 'Global — {A}-USDC book',
     takerFeeBps: 10,
     feeBakedIn: false,
     conversion: true,
-    fetch: convertedQuote(async () => {
+    fetch: convertedQuote(async (asset) => {
       const r = await fetchJSON(
-        'https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=BTC-USDC'
+        `https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=${asset}-USDC`
       );
       const d = r.data;
       return { bid: +d.bestBid, ask: +d.bestAsk, last: +d.price };
     }),
-    depthFetch: convertedDepth(async () => {
+    depthFetch: convertedDepth(async (asset) => {
       const r = await fetchJSON(
-        'https://api.kucoin.com/api/v1/market/orderbook/level2_100?symbol=BTC-USDC'
+        `https://api.kucoin.com/api/v1/market/orderbook/level2_100?symbol=${asset}-USDC`
       );
       return { bids: r.data.bids, asks: r.data.asks };
     }),
   },
   cryptocom: {
     label: 'Crypto.com',
-    note: 'Global — BTC-USD book',
+    note: 'Global — {A}-USD book',
     takerFeeBps: 50,
     feeBakedIn: false,
     conversion: true,
-    fetch: convertedQuote(async () => {
+    fetch: convertedQuote(async (asset) => {
       const r = await fetchJSON(
-        'https://api.crypto.com/exchange/v1/public/get-book?instrument_name=BTC_USD&depth=10'
+        `https://api.crypto.com/exchange/v1/public/get-book?instrument_name=${asset}_USD&depth=10`
       );
       const d = r.result.data[0];
       const bid = +d.bids[0][0],
         ask = +d.asks[0][0];
       return { bid, ask, last: (bid + ask) / 2 };
     }),
-    depthFetch: convertedDepth(async () => {
+    depthFetch: convertedDepth(async (asset) => {
       const r = await fetchJSON(
-        'https://api.crypto.com/exchange/v1/public/get-book?instrument_name=BTC_USD&depth=50'
+        `https://api.crypto.com/exchange/v1/public/get-book?instrument_name=${asset}_USD&depth=50`
       );
       const d = r.result.data[0];
       return { bids: d.bids, asks: d.asks };
@@ -367,19 +410,19 @@ const exchanges = {
   },
   coinbase: {
     label: 'Coinbase',
-    note: 'Global — BTC-USD book',
+    note: 'Global — {A}-USD book',
     takerFeeBps: 60,
     feeBakedIn: false,
     conversion: true,
-    fetch: convertedQuote(async () => {
+    fetch: convertedQuote(async (asset) => {
       const r = await fetchJSON(
-        'https://api.exchange.coinbase.com/products/BTC-USD/ticker'
+        `https://api.exchange.coinbase.com/products/${asset}-USD/ticker`
       );
       return { bid: +r.bid, ask: +r.ask, last: +r.price };
     }),
-    depthFetch: convertedDepth(async () => {
+    depthFetch: convertedDepth(async (asset) => {
       const r = await fetchJSON(
-        'https://api.exchange.coinbase.com/products/BTC-USD/book?level=2'
+        `https://api.exchange.coinbase.com/products/${asset}-USD/book?level=2`
       );
       return { bids: r.bids, asks: r.asks };
     }),
@@ -392,18 +435,18 @@ const exchanges = {
     note: 'Order book top',
     takerFeeBps: 10,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.pcrypto.com/openapi/quote/v1/ticker/bookTicker?symbol=BTCAUD'
+        `https://api.pcrypto.com/openapi/quote/v1/ticker/bookTicker?symbol=${asset}AUD`
       );
-      if (!r.askPrice) throw new Error(`Pepperstone: ${r.msg || 'no BTCAUD quote'}`);
+      if (!r.askPrice) throw new Error(`Pepperstone: ${r.msg || `no ${asset}AUD quote`}`);
       const bid = +r.bidPrice;
       const ask = +r.askPrice;
       return { bid, ask, last: (bid + ask) / 2 };
     },
-    depthFetch: async () => {
+    depthFetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.pcrypto.com/openapi/quote/v1/depth?symbol=BTCAUD&limit=200'
+        `https://api.pcrypto.com/openapi/quote/v1/depth?symbol=${asset}AUD&limit=200`
       );
       if (!r.asks) throw new Error(`Pepperstone depth: ${r.msg || 'no book'}`);
       return normalizeDepth(r.bids, r.asks);
@@ -414,15 +457,15 @@ const exchanges = {
     note: 'Retail broker — spread in quote, + 0.6% trading fee on top (standard tier)',
     takerFeeBps: 60,
     feeBakedIn: false,
-    fetch: async () => {
+    fetch: async (asset) => {
       const r = await fetchJSON(
-        'https://api.swyftx.com.au/markets/info/basic/BTC/'
+        `https://api.swyftx.com.au/markets/info/basic/${asset}/`
       );
-      const btc = Array.isArray(r) ? r[0] : r;
+      const t = Array.isArray(r) ? r[0] : r;
       return {
-        bid: +btc.sell,
-        ask: +btc.buy,
-        last: (+btc.sell + +btc.buy) / 2,
+        bid: +t.sell,
+        ask: +t.buy,
+        last: (+t.sell + +t.buy) / 2,
       };
     },
   },
@@ -440,22 +483,39 @@ function currentFeeBps(ex) {
   return p ? p.feeBps : ex.takerFeeBps;
 }
 
-function effectivePrice(ex, ask) {
-  return ex.feeBakedIn ? ask : ask * (1 + currentFeeBps(ex) / 10_000);
+// The fee for this asset right now: the venue's live schedule where it
+// publishes one, falling back to the static (promo-aware) rate if that read
+// fails.
+async function feeBpsFor(ex, asset) {
+  if (ex.liveFeeBps) {
+    try {
+      const bps = await ex.liveFeeBps(asset);
+      if (Number.isFinite(bps)) return bps;
+    } catch {}
+  }
+  return currentFeeBps(ex);
 }
 
-async function runSample(id) {
+function effectivePrice(ex, ask, feeBps) {
+  return ex.feeBakedIn ? ask : ask * (1 + feeBps / 10_000);
+}
+
+async function runSample(id, asset = 'BTC') {
   const ex = exchanges[id];
   if (!ex) throw new Error(`unknown exchange: ${id}`);
-  const data = await ex.fetch();
+  if (!ASSETS.includes(asset)) throw new Error(`unknown asset: ${asset}`);
+  const [data, feeBps] = await Promise.all([
+    ex.fetch(asset),
+    feeBpsFor(ex, asset),
+  ]);
   if (!Number.isFinite(data.bid) || !Number.isFinite(data.ask)) {
     throw new Error('no valid price (venue API may be geo-restricted or down)');
   }
   return {
     ...data,
-    takerFeeBps: currentFeeBps(ex),
+    takerFeeBps: feeBps,
     feeBakedIn: ex.feeBakedIn,
-    effectiveAsk: effectivePrice(ex, data.ask),
+    effectiveAsk: effectivePrice(ex, data.ask, feeBps),
   };
 }
 
@@ -463,18 +523,18 @@ async function runSample(id) {
 // ask ladder; null if the provided levels can't fill it. Mirrors the frontend.
 function walkBookAvg(asks, sizeAud) {
   let spent = 0,
-    btc = 0;
+    qty = 0;
   for (const [p, v] of asks) {
     const cost = p * v;
     if (spent + cost >= sizeAud) {
-      btc += (sizeAud - spent) / p;
+      qty += (sizeAud - spent) / p;
       spent = sizeAud;
       break;
     }
     spent += cost;
-    btc += v;
+    qty += v;
   }
-  return spent >= sizeAud - 0.5 ? sizeAud / btc : null;
+  return spent >= sizeAud - 0.5 ? sizeAud / qty : null;
 }
 
 // Effective (fee-inclusive) price to buy `sizeAud` worth: walk the book when
@@ -485,7 +545,7 @@ function effectiveForSize(ex, quote, depthAsks, sizeAud) {
   if (ex.feeBakedIn) return quote.effectiveAsk; // spread-inclusive; size-agnostic
   if (depthAsks && depthAsks.length) {
     const avg = walkBookAvg(depthAsks, sizeAud);
-    return avg ? avg * (1 + currentFeeBps(ex) / 10_000) : null;
+    return avg ? avg * (1 + quote.takerFeeBps / 10_000) : null;
   }
   return quote.effectiveAsk;
 }
@@ -518,19 +578,31 @@ const LOGO_TYPES = {
 };
 
 const server = http.createServer(async (req, res) => {
-  if (req.url === '/' || req.url === '/index.html') {
+  const url = new URL(req.url, 'http://localhost');
+  const pathname = url.pathname;
+
+  if (pathname === '/' || pathname === '/index.html') {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.end(fs.readFileSync(path.join(__dirname, 'public', 'index.html')));
     return;
   }
 
-  if (req.url === '/log' || req.url === '/history' || req.url === '/log.html') {
+  if (pathname === '/log' || pathname === '/history' || pathname === '/log.html') {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.end(fs.readFileSync(path.join(__dirname, 'public', 'log.html')));
     return;
   }
 
-  if (req.url === '/api/exchanges') {
+  // API routes take ?asset=BTC|ETH (default BTC).
+  const asset = (url.searchParams.get('asset') || 'BTC').toUpperCase();
+  if (pathname.startsWith('/api/') && !ASSETS.includes(asset)) {
+    res.statusCode = 400;
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ error: `unknown asset: ${asset}` }));
+    return;
+  }
+
+  if (pathname === '/api/exchanges') {
     const list = Object.entries(exchanges).map(([id, v]) => {
       // Only a promo that is currently live is exposed; takerFeeBps already
       // reflects it, so the UI always shows the fee actually charged now.
@@ -538,7 +610,9 @@ const server = http.createServer(async (req, res) => {
       return {
         id,
         label: v.label,
-        note: v.note,
+        note: v.note.replaceAll('{A}', asset),
+        // Static rate; venues with a live fee schedule (liveFeeBps) report
+        // the fee actually charged in each /api/spread response.
         takerFeeBps: currentFeeBps(v),
         feeBakedIn: v.feeBakedIn,
         orderBook: !!v.depthFetch,
@@ -560,7 +634,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (req.url === '/api/history') {
+  if (pathname === '/api/history') {
     const csvPath = path.join(__dirname, 'data', 'samples.csv');
     res.setHeader('Content-Type', 'application/json');
     if (!fs.existsSync(csvPath)) {
@@ -579,7 +653,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const dm = req.url.match(/^\/api\/depth\/([\w-]+)$/);
+  const dm = pathname.match(/^\/api\/depth\/([\w-]+)$/);
   if (dm) {
     const id = dm[1];
     const ex = exchanges[id];
@@ -594,7 +668,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     try {
-      const d = await ex.depthFetch();
+      const d = await ex.depthFetch(asset);
       res.end(JSON.stringify({ orderBook: true, ...d, ts: Date.now() }));
     } catch (e) {
       res.statusCode = 502;
@@ -603,11 +677,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const m = req.url.match(/^\/api\/spread\/([\w-]+)$/);
+  const m = pathname.match(/^\/api\/spread\/([\w-]+)$/);
   if (m) {
     res.setHeader('Content-Type', 'application/json');
     try {
-      const data = await runSample(m[1]);
+      const data = await runSample(m[1], asset);
       res.end(JSON.stringify({ ...data, ts: Date.now() }));
     } catch (e) {
       res.statusCode = m[1] in exchanges ? 502 : 404;
@@ -616,7 +690,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  const lm = req.url.match(/^\/logos\/(.+)$/);
+  const lm = pathname.match(/^\/logos\/(.+)$/);
   if (lm) {
     const file = decodeURIComponent(lm[1].split('?')[0]);
     if (file.includes('..') || file.includes('/')) {
@@ -642,6 +716,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 module.exports = {
+  ASSETS,
   exchanges,
   runSample,
   effectivePrice,

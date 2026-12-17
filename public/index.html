@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>BTC/AUD Spread Dashboard</title>
+    <title>Crypto/AUD Spread Dashboard</title>
     <style>
       :root {
         --bg-0: #f4f6f9;
@@ -96,6 +96,30 @@
         gap: 10px;
         align-items: center;
         flex-wrap: wrap;
+      }
+      .seg {
+        display: inline-flex;
+        background: var(--bg-2);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 3px;
+        gap: 2px;
+      }
+      .seg button {
+        font-family: inherit;
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        padding: 6px 12px;
+        border-radius: 8px;
+        font-size: 13px;
+        cursor: pointer;
+        font-weight: 500;
+      }
+      .seg button.on {
+        background: var(--bg-1);
+        color: var(--text);
+        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
       }
       .toggle {
         display: flex;
@@ -627,13 +651,17 @@
     <div class="wrap">
       <header>
         <div>
-          <h1><span class="dot"></span>BTC/AUD Spread Dashboard</h1>
+          <h1><span class="dot"></span><span id="pair-title">BTC/AUD</span> Spread Dashboard</h1>
           <div class="sub">
             Live bid/ask across Australian exchanges with public APIs.
           </div>
         </div>
         <div class="controls">
-          <label class="toggle" title="Show only venues with a native BTC/AUD spot market — hide the USD-routed (USDC-converted) exchanges">
+          <div class="seg" id="asset-seg" role="group" aria-label="Market">
+            <button data-asset="BTC" class="on" aria-pressed="true">BTC/AUD</button>
+            <button data-asset="ETH" aria-pressed="false">ETH/AUD</button>
+          </div>
+          <label class="toggle" title="Show only venues with a native AUD spot market — hide the USD-routed (USDC-converted) exchanges">
             <input type="checkbox" id="native-toggle" />
             <span class="track"><span class="thumb"></span></span>
             <span class="lbl">Native AUD only</span>
@@ -671,6 +699,17 @@
       const amountInput = document.getElementById('amount');
       const fetchAllBtn = document.getElementById('fetch-all');
       const nativeToggle = document.getElementById('native-toggle');
+      const assetSeg = document.getElementById('asset-seg');
+
+      const ASSETS = ['BTC', 'ETH'];
+      // The market on show. On a switch, `gen` is bumped so any late result
+      // for the previous asset is dropped, and its requests are aborted so
+      // they stop holding the browser's few connections to the server.
+      let asset = 'BTC';
+      let gen = 0;
+      let inflight = new AbortController();
+      // Once the user has fetched prices, switching market fetches straight away.
+      let userFetched = false;
 
       const fmtAud = (n) =>
         Number.isFinite(n)
@@ -680,7 +719,7 @@
               maximumFractionDigits: 2,
             })
           : '—';
-      const fmtBtc = (n) => n.toFixed(8) + ' BTC';
+      const fmtQty = (n) => n.toFixed(8) + ' ' + asset;
       const fmtPct = (n) => n.toFixed(3) + '%';
       const fmtTime = (ts) => new Date(ts).toLocaleTimeString('en-AU');
       const fmtK = (n) =>
@@ -732,6 +771,7 @@
         card.dataset.baked = ex.feeBakedIn ? '1' : '0';
         card.dataset.orderbook = ex.orderBook ? '1' : '0';
         card.dataset.conversion = ex.conversion ? '1' : '0';
+        card.dataset.promo = ex.promo ? '1' : '0';
         const feeLabel = ex.promo
           ? fmtPct(ex.takerFeeBps / 100) + ' — special offer'
           : ex.feeBakedIn
@@ -741,7 +781,7 @@
           ? `<div class="promo-ticker">✦ ${ex.promo.label}<span>${ex.promo.note}</span></div>`
           : '';
         const conversionMarkup = ex.conversion
-          ? `<div class="conv-note">↔ ${ex.conversionNote || 'Priced via AUD→USDC, then transferred to the exchange to buy BTC — modelled at ~0.5% all-in conversion + routing.'}</div>`
+          ? `<div class="conv-note">↔ ${ex.conversionNote || `Priced via AUD→USDC, then transferred to the exchange to buy ${asset} — modelled at ~0.5% all-in conversion + routing.`}</div>`
           : '';
         const depthMarkup = ex.orderBook
           ? `
@@ -779,8 +819,8 @@
             <div class="row empty"><div class="k">Taker fee</div><div class="v" data-fee-label>${feeLabel}</div></div>
           </div>
           <div class="btc-line">
-            <div class="k">Estimated BTC received for A$<span data-amount>500</span></div>
-            <div class="v" data-btc>— BTC</div>
+            <div class="k">Estimated ${asset} received for A$<span data-amount>500</span></div>
+            <div class="v" data-qty>— ${asset}</div>
           </div>
           ${depthMarkup}
           <div class="card-foot">
@@ -796,6 +836,8 @@
       }
 
       async function fetchOne(id) {
+        const g = gen;
+        userFetched = true;
         const card = grid.querySelector(`[data-id="${id}"]`);
         const btn = card.querySelector('[data-fetch]');
         const err = card.querySelector('[data-err]');
@@ -805,9 +847,21 @@
         err.style.display = 'none';
 
         try {
-          const r = await fetch(`/api/spread/${id}`);
+          const r = await fetch(`/api/spread/${id}?asset=${asset}`, {
+            signal: inflight.signal,
+          });
           const d = await r.json();
+          if (g !== gen) return; // asset switched while this was in flight
           if (!r.ok) throw new Error(d.error || 'fetch failed');
+
+          // The fee actually charged for this asset (some venues set it per
+          // pair, e.g. CoinByte's 0% ETH promo).
+          card.dataset.fee = d.takerFeeBps;
+          if (card.dataset.baked !== '1' && card.dataset.promo !== '1') {
+            card.querySelector('[data-fee-label]').textContent = fmtPct(
+              d.takerFeeBps / 100
+            );
+          }
 
           const pctSpread = ((d.ask - d.bid) / d.bid) * 100;
 
@@ -831,6 +885,7 @@
           markWinner();
           if (card.dataset.orderbook === '1') fetchDepth(id);
         } catch (e) {
+          if (g !== gen) return;
           err.textContent = e.message;
           err.style.display = 'block';
         } finally {
@@ -841,21 +896,21 @@
       }
 
       // Walk the ask ladder to fill `size` AUD; returns average fill price and
-      // BTC obtained, or null if the book (within the levels we have) is too thin.
+      // coins obtained, or null if the book (within the levels we have) is too thin.
       function walkBook(asks, size) {
         let spent = 0,
-          btc = 0;
+          qty = 0;
         for (const [p, v] of asks) {
           const cost = p * v;
           if (spent + cost >= size) {
-            btc += (size - spent) / p;
+            qty += (size - spent) / p;
             spent = size;
             break;
           }
           spent += cost;
-          btc += v;
+          qty += v;
         }
-        return spent >= size - 0.5 ? { avg: size / btc, btc } : null;
+        return spent >= size - 0.5 ? { avg: size / qty, qty } : null;
       }
 
       function slipClass(pct) {
@@ -865,7 +920,9 @@
       }
 
       // Taker fee (bps) to apply to a card — the fee the venue charges right
-      // now, as served by /api/exchanges (promo-aware while a promo is live).
+      // now for this asset: from /api/exchanges, then replaced by the fee in
+      // each /api/spread response (which reads live schedules where a venue
+      // publishes one).
       function feeBpsFor(card) {
         return +card.dataset.fee;
       }
@@ -892,14 +949,18 @@
           if (el) el.textContent = val;
         };
         set('[data-amount]', amount);
-        set('[data-btc]', Number.isNaN(eff) ? 'Book too thin' : fmtBtc(eff ? amount / eff : 0));
+        set('[data-qty]', Number.isNaN(eff) ? 'Book too thin' : fmtQty(eff ? amount / eff : 0));
       }
 
       async function fetchDepth(id) {
+        const g = gen;
         const card = grid.querySelector(`[data-id="${id}"]`);
         try {
-          const r = await fetch(`/api/depth/${id}`);
+          const r = await fetch(`/api/depth/${id}?asset=${asset}`, {
+            signal: inflight.signal,
+          });
           const d = await r.json();
+          if (g !== gen) return;
           if (!r.ok || !d.orderBook || !d.bids?.length || !d.asks?.length)
             return;
           renderSlippage(card, d.asks);
@@ -1028,7 +1089,7 @@
           cross.setAttribute('x2', vx);
           cross.setAttribute('opacity', '0.5');
           cross.setAttribute('stroke', isBid ? 'var(--good)' : 'var(--bad)');
-          tip.innerHTML = `${fmtAud(price)}<br /><b class="${isBid ? 'tbid' : 'task'}">${cum.toFixed(4)} BTC</b> · ${fmtAud(cum * price)}`;
+          tip.innerHTML = `${fmtAud(price)}<br /><b class="${isBid ? 'tbid' : 'task'}">${cum.toFixed(4)} ${asset}</b> · ${fmtAud(cum * price)}`;
           tip.style.left = vx * s + 'px';
           tip.style.top = y(cum) * s + 'px';
           tip.style.opacity = '1';
@@ -1048,7 +1109,9 @@
         const ids = [...grid.querySelectorAll('.card')].map(
           (c) => c.dataset.id
         );
+        const g = gen;
         await Promise.all(ids.map(fetchOne));
+        if (g !== gen) return;
         fetchAllBtn.disabled = false;
         fetchAllBtn.textContent = 'Refresh all';
       }
@@ -1099,7 +1162,7 @@
         markWinner();
       });
 
-      // Show only native BTC/AUD venues (hide the USD-routed conversion ones).
+      // Show only native AUD venues (hide the USD-routed conversion ones).
       function applyVenueFilter() {
         grid.querySelectorAll('.card').forEach((card) => {
           card.classList.toggle(
@@ -1113,11 +1176,48 @@
       fetchAllBtn.addEventListener('click', fetchAll);
       nativeToggle.addEventListener('change', applyVenueFilter);
 
-      (async () => {
-        const r = await fetch('/api/exchanges');
+      // Build the cards for the current asset from scratch, so no price, fee
+      // or depth from the other market can linger on a card.
+      async function loadAsset(autoFetch) {
+        const g = gen;
+        document.getElementById('pair-title').textContent = `${asset}/AUD`;
+        document.title = `${asset}/AUD Spread Dashboard`;
+        assetSeg.querySelectorAll('button').forEach((b) => {
+          const on = b.dataset.asset === asset;
+          b.classList.toggle('on', on);
+          b.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+        document.getElementById('summary').style.display = 'none';
+        fetchAllBtn.disabled = false;
+        fetchAllBtn.textContent = 'Fetch all';
+
+        const r = await fetch(`/api/exchanges?asset=${asset}`);
         const list = await r.json();
-        list.forEach((ex) => grid.appendChild(renderCard(ex)));
-      })();
+        if (g !== gen) return;
+        grid.replaceChildren(...list.map(renderCard));
+        applyVenueFilter();
+        if (autoFetch) fetchAll();
+      }
+
+      assetSeg.addEventListener('click', (e) => {
+        const b = e.target.closest('button');
+        if (!b || b.dataset.asset === asset) return;
+        asset = b.dataset.asset;
+        gen++;
+        inflight.abort();
+        inflight = new AbortController();
+        const u = new URL(location.href);
+        u.searchParams.set('asset', asset);
+        history.replaceState(null, '', u);
+        loadAsset(userFetched);
+      });
+
+      // ?asset=ETH links straight to that market.
+      const requested = new URLSearchParams(location.search)
+        .get('asset')
+        ?.toUpperCase();
+      if (ASSETS.includes(requested)) asset = requested;
+      loadAsset(false);
     </script>
   </body>
 </html>
