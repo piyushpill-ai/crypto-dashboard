@@ -375,6 +375,9 @@ const exchanges = {
       const r = await fetchJSON(
         `https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=${asset}-USDC`
       );
+      // KuCoin reports failures (region blocks, rate limits) as a code/msg
+      // body with no data.
+      if (!r.data) throw new Error(`KuCoin: ${r.msg || `code ${r.code}`}`);
       const d = r.data;
       return { bid: +d.bestBid, ask: +d.bestAsk, last: +d.price };
     }),
@@ -382,6 +385,7 @@ const exchanges = {
       const r = await fetchJSON(
         `https://api.kucoin.com/api/v1/market/orderbook/level2_100?symbol=${asset}-USDC`
       );
+      if (!r.data) throw new Error(`KuCoin depth: ${r.msg || `code ${r.code}`}`);
       return { bids: r.data.bids, asks: r.data.asks };
     }),
   },
