@@ -334,6 +334,11 @@
       .card.winner .winner-badge {
         display: block;
       }
+      /* The badge is pinned top-right, where the spread pill sits; drop the
+         pill below it so the spread stays readable on the winning card. */
+      .card.winner .card-head .spread-pill {
+        margin-top: 18px;
+      }
       .summary {
         background: var(--bg-1);
         border: 1px solid var(--line);
@@ -621,6 +626,48 @@
       .slip .tile .slp.bad {
         color: var(--bad);
       }
+      .liq {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 10px;
+        margin-bottom: 6px;
+        font-size: 12px;
+      }
+      .liq .k {
+        color: var(--muted);
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      .liq-tier {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid currentColor;
+      }
+      .liq-tier.deep {
+        color: var(--good);
+      }
+      .liq-tier.good {
+        color: var(--accent-2);
+      }
+      .liq-tier.moderate {
+        color: var(--warn);
+      }
+      .liq-tier.thin {
+        color: var(--bad);
+      }
+      .liq .liq-v {
+        font-variant-numeric: tabular-nums;
+        color: var(--text);
+      }
+      .liq .liq-note {
+        color: var(--muted);
+        font-size: 11px;
+      }
       .broker-note {
         border-top: 1px solid var(--line);
         padding-top: 12px;
@@ -688,7 +735,10 @@
         the quoted ask × (1 + fee), or the quote as-is where the fee is baked
         in (Swyftx). Small amounts fill at top-of-book; larger amounts include
         slippage. Depth charts and slippage tiles (A$1k/10k/100k) use live
-        order-book data, so retail brokers show no depth. Winner = lowest
+        order-book data, so retail brokers show no depth. Liquidity = A$ of
+        asks within 1% of the mid price (Deep ≥ A$250k, Good ≥ A$50k,
+        Moderate ≥ A$10k, else Thin); "+" marks a lower bound where the
+        exchange's API returns a limited book. Winner = lowest
         effective price for the entered amount.
         Samples collected every 4h. <a href="/log" style="color: var(--accent)">View the run history log →</a>
       </footer>
@@ -797,7 +847,8 @@
               <div class="depth-tip" data-tip></div>
             </div>
           </div>
-          <div class="slip" data-slip style="display:none"></div>`
+          <div class="slip" data-slip style="display:none"></div>
+          <div class="liq" data-liq style="display:none"></div>`
           : `<div class="broker-note">Single broker quote — no public order book to measure depth.</div>`;
         card.innerHTML = `
           ${promoMarkup}
@@ -964,6 +1015,7 @@
           if (!r.ok || !d.orderBook || !d.bids?.length || !d.asks?.length)
             return;
           renderSlippage(card, d.asks);
+          renderLiquidity(card, d.bids, d.asks);
           renderDepth(card, d.bids, d.asks);
           card.__asks = d.asks;
           updateEffective(card);
@@ -985,6 +1037,53 @@
           })
           .join('');
         slip.style.display = 'grid';
+      }
+
+      // Liquidity score: A$ of asks within 1% of the mid price — what a buyer can
+      // take before paying more than 1% over mid. Measuring from the mid (not
+      // the best ask) means a wide spread lowers the score too.
+      const LIQ_BAND = 0.01;
+      const LIQ_TIERS = [
+        [250000, 'deep', 'Deep'],
+        [50000, 'good', 'Good'],
+        [10000, 'moderate', 'Moderate'],
+        [0, 'thin', 'Thin'],
+      ];
+      const fmtAudShort = (n) =>
+        n >= 1e6
+          ? 'A$' + (n / 1e6).toFixed(1) + 'M'
+          : n >= 1e3
+            ? 'A$' + Math.round(n / 1e3) + 'k'
+            : 'A$' + Math.round(n);
+
+      function renderLiquidity(card, bids, asks) {
+        const el = card.querySelector('[data-liq]');
+        if (!el) return;
+        const mid = (bids[0][0] + asks[0][0]) / 2;
+        const limit = mid * (1 + LIQ_BAND);
+        const aud = asks
+          .filter(([p]) => p <= limit)
+          .reduce((sum, [p, v]) => sum + p * v, 0);
+        // If the venue's API stopped returning levels before the 1% mark, the
+        // real figure is at least this much.
+        const truncated = asks[asks.length - 1][0] < limit;
+        const [, cls, label] = LIQ_TIERS.find(([min]) => aud >= min);
+        const conv = card.dataset.conversion === '1';
+        el.title =
+          `A$ of ${asset} offered within 1% of the mid price ` +
+          `(${fmtAud(mid)}). Deep ≥ A$250k · Good ≥ A$50k · Moderate ≥ A$10k.` +
+          (truncated
+            ? ` The exchange's API returned only ${asks.length} price levels, ending before the 1% mark, so this is a lower bound.`
+            : '') +
+          (conv
+            ? ' Measured on the USD book; the AUD→USDC swap needed to get there is not included.'
+            : '');
+        el.innerHTML =
+          `<span class="k">Liquidity</span>` +
+          `<span class="liq-tier ${cls}">${label}</span>` +
+          `<span class="liq-v">${fmtAudShort(aud)}${truncated ? '+' : ''} within 1%</span>` +
+          (conv ? `<span class="liq-note">USD book</span>` : '');
+        el.style.display = 'flex';
       }
 
       // Cumulative order-book depth chart, drawn as mirrored step areas around
