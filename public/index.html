@@ -334,6 +334,11 @@
       .card.winner .winner-badge {
         display: block;
       }
+      /* The badge is pinned top-right, where the spread pill sits; drop the
+         pill below it so the spread stays readable on the winning card. */
+      .card.winner .card-head .spread-pill {
+        margin-top: 18px;
+      }
       .summary {
         background: var(--bg-1);
         border: 1px solid var(--line);
