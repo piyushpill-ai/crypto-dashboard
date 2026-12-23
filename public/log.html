@@ -161,7 +161,6 @@
     </div>
 
     <script>
-      const CONV = new Set(['binance', 'kucoin', 'cryptocom', 'coinbase']);
       let META = {}; // id -> {label, logo, conversion}
       let RUNS = []; // [{ts, rows:[{id,metricVal,...}]}]
       let metric = 'eff_1k';
@@ -215,7 +214,7 @@
           let venues = run.rows.filter(
             (s) => assetOf(s) === asset && Number.isFinite(metricVal(s))
           );
-          if (nativeOnly) venues = venues.filter((s) => !CONV.has(s.exchange));
+          if (nativeOnly) venues = venues.filter((s) => !META[s.exchange]?.conversion);
           if (venues.length < 2) continue;
           counted++;
           venues.sort((a, b) => metricVal(a) - metricVal(b));

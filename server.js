@@ -389,6 +389,33 @@ const exchanges = {
       return { bids: r.data.bids, asks: r.data.asks };
     }),
   },
+  gateio: {
+    label: 'Gate.io',
+    note: 'Global — {A}-USDC book',
+    // 0.10% taker at VIP 0 per gate.com/en-au/fee (some older Gate pages
+    // say 0.20%).
+    takerFeeBps: 10,
+    feeBakedIn: false,
+    conversion: true,
+    // Gate reports failures (bad pair, region blocks) as a label/message body.
+    fetch: convertedQuote(async (asset) => {
+      const r = await fetchJSON(
+        `https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${asset}_USDC`
+      );
+      if (!Array.isArray(r) || !r[0]) {
+        throw new Error(`Gate.io: ${r.message || r.label || 'no ticker'}`);
+      }
+      const t = r[0];
+      return { bid: +t.highest_bid, ask: +t.lowest_ask, last: +t.last };
+    }),
+    depthFetch: convertedDepth(async (asset) => {
+      const r = await fetchJSON(
+        `https://api.gateio.ws/api/v4/spot/order_book?currency_pair=${asset}_USDC&limit=100`
+      );
+      if (!r.asks) throw new Error(`Gate.io depth: ${r.message || r.label}`);
+      return { bids: r.bids, asks: r.asks };
+    }),
+  },
   cryptocom: {
     label: 'Crypto.com',
     note: 'Global — {A}-USD book',
@@ -569,6 +596,7 @@ const LOGOS = {
   swyftx: 'swyftx.png',
   binance: 'binance.png',
   kucoin: 'kucoin.webp',
+  gateio: 'gateio.png',
   cryptocom: 'crypto.com.png',
   coinbase: 'coinbase.png',
 };
